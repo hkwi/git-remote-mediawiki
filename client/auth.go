@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,18 +15,33 @@ import (
 // Login performs a MediaWiki login flow and returns an http.Client with a cookie jar
 // that can be used for authenticated requests. apiURL should be the full path to
 // the api.php endpoint (e.g. http://host/api.php).
-// Login performs a MediaWiki login flow and returns an http.Client with a cookie jar
-// that can be used for authenticated requests. apiURL should be the full path to
-// the api.php endpoint (e.g. http://host/api.php).
 //
 // If provided, an optional domain may be passed as the fourth argument. Example:
 // Login(apiURL, username, password, domain)
 func Login(apiURL, username, password string, domain ...string) (*http.Client, error) {
+	return login(context.Background(), true, apiURL, username, password, domain...)
+}
+
+func LoginWithContext(ctx context.Context, apiURL, username, password string, domain ...string) (*http.Client, error) {
+	return login(ctx, false, apiURL, username, password, domain...)
+}
+
+func login(ctx context.Context, legacy bool, apiURL, username, password string, domain ...string) (*http.Client, error) {
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		return nil, err
 	}
 	client := &http.Client{Jar: jar}
+	do := func(request func() (*http.Request, error)) (*http.Response, error) {
+		if legacy {
+			return DoRequestWithRetry(client, request)
+		}
+		req, err := request()
+		if err != nil {
+			return nil, err
+		}
+		return client.Do(req)
+	}
 
 	// Get login token
 	tokenVals := url.Values{}
@@ -35,8 +51,8 @@ func Login(apiURL, username, password string, domain ...string) (*http.Client, e
 	tokenVals.Set("format", "json")
 
 	tokenURL := apiURL + "?" + tokenVals.Encode()
-	resp, err := DoRequestWithRetry(client, func() (*http.Request, error) {
-		req, err := http.NewRequest("GET", tokenURL, nil)
+	resp, err := do(func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, tokenURL, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -48,6 +64,9 @@ func Login(apiURL, username, password string, domain ...string) (*http.Client, e
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		if !legacy {
+			return nil, fmt.Errorf("token request HTTP %d", resp.StatusCode)
+		}
 		body, _ := io.ReadAll(resp.Body)
 		return nil, fmt.Errorf("token request HTTP %d: %s", resp.StatusCode, string(body))
 	}
@@ -84,8 +103,8 @@ func Login(apiURL, username, password string, domain ...string) (*http.Client, e
 	}
 
 	loginBody := loginVals.Encode()
-	resp2, err := DoRequestWithRetry(client, func() (*http.Request, error) {
-		req2, err := http.NewRequest("POST", apiURL, strings.NewReader(loginBody))
+	resp2, err := do(func() (*http.Request, error) {
+		req2, err := http.NewRequestWithContext(ctx, http.MethodPost, apiURL, strings.NewReader(loginBody))
 		if err != nil {
 			return nil, err
 		}
@@ -98,6 +117,9 @@ func Login(apiURL, username, password string, domain ...string) (*http.Client, e
 	}
 	defer resp2.Body.Close()
 	if resp2.StatusCode != http.StatusOK {
+		if !legacy {
+			return nil, fmt.Errorf("login request HTTP %d", resp2.StatusCode)
+		}
 		body, _ := io.ReadAll(resp2.Body)
 		return nil, fmt.Errorf("login request HTTP %d: %s", resp2.StatusCode, string(body))
 	}
@@ -115,8 +137,9 @@ func Login(apiURL, username, password string, domain ...string) (*http.Client, e
 			if strings.EqualFold(res, "success") {
 				return client, nil
 			}
-			// Debug: print server response to stderr to aid diagnosis
-			_ = json.NewEncoder(os.Stderr).Encode(loginResp)
+			if legacy {
+				_ = json.NewEncoder(os.Stderr).Encode(loginResp)
+			}
 			return nil, fmt.Errorf("login failed: %s", res)
 		}
 	}
@@ -125,13 +148,19 @@ func Login(apiURL, username, password string, domain ...string) (*http.Client, e
 			if strings.EqualFold(status, "pass") || strings.EqualFold(status, "success") {
 				return client, nil
 			}
-			// Debug: print clientlogin response
+			if !legacy {
+				return nil, fmt.Errorf("clientlogin failed: %s", status)
+			}
 			_ = json.NewEncoder(os.Stderr).Encode(loginResp)
 			if msg, ok := cl["message"].(string); ok {
 				return nil, fmt.Errorf("clientlogin failed: %s", msg)
 			}
 			return nil, fmt.Errorf("clientlogin failed: %v", cl)
 		}
+	}
+
+	if !legacy {
+		return nil, fmt.Errorf("unexpected login response")
 	}
 
 	// As a last resort, consider login successful if the jar has cookies for the host
