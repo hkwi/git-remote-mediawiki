@@ -2,6 +2,7 @@ package remotehelper
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -472,6 +473,7 @@ var uploadFile = func(httpClient *http.Client, apiURL, filename string, content 
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "Usage: git-remote-mediawiki <remote-name> <url>")
+	fmt.Fprintln(os.Stderr, "       git remote-mediawiki --reconcile <remote-name> [--dry-run|--apply]")
 }
 
 func Run(r io.Reader, w io.Writer, ew io.Writer, remotename, url string) error {
@@ -674,7 +676,7 @@ func getLastLocalRevision(remotename string) (int, error) {
 			}
 		}
 	}
-	return 0, nil
+	return reconcileCheckpoint(remotename, refTarget)
 }
 
 func getCommitMinor(commit string) bool {
@@ -2346,12 +2348,7 @@ func mergeUniqueStrings(values ...[]string) []string {
 	return merged
 }
 
-func doImport(w io.Writer, ew io.Writer, remotename, apiURL, rawURL string, refs []string) error {
-	// Attempt to read credentials from git config for this remote (so we
-	// can import pages from wikis that require login).
-	var httpClient *http.Client
-	var err error
-
+func trackingConfig(remotename string) (trackedPages, trackedCategories, trackedNamespaces []string) {
 	// Allow selection of pages via git config similar to the Perl helper.
 	// Legacy plural keys keep the historical whitespace-splitting behavior.
 	// Singular keys support true multi-value config entries, preserving spaces.
@@ -2362,21 +2359,24 @@ func doImport(w io.Writer, ew io.Writer, remotename, apiURL, rawURL string, refs
 	trackedCategoryStr, _, _ := gitExec("config", "--get-all", "remote."+remotename+".category")
 	trackedNamespaceStr, _, _ := gitExec("config", "--get-all", "remote."+remotename+".namespace")
 
-	trackedPages := mergeUniqueStrings(
+	trackedPages = mergeUniqueStrings(
 		parseLegacyConfigList(trackedPagesStr),
 		parseMultiValueConfigList(trackedPageStr),
 	)
-	trackedCategories := mergeUniqueStrings(
+	trackedCategories = mergeUniqueStrings(
 		parseLegacyConfigList(trackedCategoriesStr),
 		parseMultiValueConfigList(trackedCategoryStr),
 	)
-	trackedNamespaces := mergeUniqueStrings(
+	trackedNamespaces = mergeUniqueStrings(
 		parseLegacyConfigList(trackedNamespacesStr),
 		parseMultiValueConfigList(trackedNamespaceStr),
 	)
 
-	// Read credentials from git config early so we can decide whether
-	// to use the test override or perform authenticated fetches.
+	return
+}
+
+func importHTTPClient(ctx context.Context, ew io.Writer, remotename, apiURL, rawURL string) (*http.Client, bool, error) {
+	var httpClient *http.Client
 	username, _, _ := gitExec("config", "--get", "remote."+remotename+".mwLogin")
 	password, _, _ := gitExec("config", "--get", "remote."+remotename+".mwPassword")
 	domain, _, _ := gitExec("config", "--get", "remote."+remotename+".mwDomain")
@@ -2400,29 +2400,42 @@ func doImport(w io.Writer, ew io.Writer, remotename, apiURL, rawURL string, refs
 	// If we have a username, try to login and create an authenticated http client.
 	if username != "" {
 		debugf(ew, "attempting login user=%q domain=%q password_len=%d", username, domain, len(password))
-		var cClient *http.Client
-		var errl error
-		if domain != "" {
-			cClient, errl = client.Login(apiURL, username, password, domain)
-		} else {
-			cClient, errl = client.Login(apiURL, username, password)
+		login := client.Login
+		if ctx != nil {
+			login = func(apiURL, username, password string, domain ...string) (*http.Client, error) {
+				return client.LoginWithContext(ctx, apiURL, username, password, domain...)
+			}
 		}
+		cClient, errl := login(apiURL, username, password, domain)
 		if errl != nil {
 			// inform credential helper of rejection
 			_ = sendCredentialsToGitCredential(ew, "reject", rawURL, username)
 			fmt.Fprintf(ew, "login failed: %v\n", errl)
-			return ErrAuthFailed
+			return nil, false, ErrAuthFailed
 		}
 		// login success -> approve credential
 		_ = sendCredentialsToGitCredential(ew, "approve", rawURL, username)
 		httpClient = cClient
 	}
 
+	return httpClient, username != "" || password != "", nil
+}
+
+func doImport(w io.Writer, ew io.Writer, remotename, apiURL, rawURL string, refs []string) error {
+	trackedPages, trackedCategories, trackedNamespaces := trackingConfig(remotename)
+	httpClient, hasCredentials, err := importHTTPClient(nil, ew, remotename, apiURL, rawURL)
+	if err != nil {
+		return err
+	}
+
 	// Default to revision-based imports for correctness. The legacy single
 	// snapshot import is retained only for shallow mode.
 	if !getShallow(remotename) {
 		// determine last local and last remote revision ids
-		lastLocal, _ := getLastLocalRevision(remotename)
+		lastLocal, err := getLastLocalRevision(remotename)
+		if err != nil {
+			return err
+		}
 		fetchFrom := lastLocal + 1
 		lastRemote, err := getLastGlobalRemoteRevFunc(httpClient, apiURL)
 		if err != nil {
@@ -2463,7 +2476,7 @@ func doImport(w io.Writer, ew io.Writer, remotename, apiURL, rawURL string, refs
 
 	// Shallow mode: import a single commit snapshot of tracked pages.
 	var pages []client.Page
-	if getAllPagesContentFunc != nil && username == "" && password == "" && len(trackedPages) == 0 && len(trackedCategories) == 0 && len(trackedNamespaces) == 0 {
+	if getAllPagesContentFunc != nil && !hasCredentials && len(trackedPages) == 0 && len(trackedCategories) == 0 && len(trackedNamespaces) == 0 {
 		pages, err = getAllPagesContentFunc(apiURL, 0, 0)
 		if err != nil {
 			return err
@@ -2595,6 +2608,12 @@ func doPush(w io.Writer, ew io.Writer, remotename, apiURL, rawURL string, refs [
 		if refExists("refs/mediawiki/" + remotename + "/master^0") {
 			baseCommit, _, _ = gitExec("rev-parse", "refs/mediawiki/"+remotename+"/master^0")
 			baseCommit = strings.TrimSpace(baseCommit)
+		}
+
+		if err := checkReconciledPushBase(remotename, baseCommit, commit); err != nil {
+			fmt.Fprintln(ew, err)
+			fmt.Fprintf(w, "error %s fetch and integrate the reconciled Wiki tree first\n", remoteRef)
+			continue
 		}
 
 		files, err := changedMWFilesFunc(baseCommit, commit)
@@ -2738,6 +2757,18 @@ func doPush(w io.Writer, ew io.Writer, remotename, apiURL, rawURL string, refs [
 }
 
 func Main() {
+	if len(os.Args) >= 2 && os.Args[1] == "--reconcile" {
+		if len(os.Args) < 3 || len(os.Args) > 4 ||
+			(len(os.Args) == 4 && os.Args[3] != "--apply" && os.Args[3] != "--dry-run") {
+			usage()
+			os.Exit(1)
+		}
+		if err := reconcileWiki(os.Stdout, os.Stderr, os.Args[2], len(os.Args) == 4 && os.Args[3] == "--apply"); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) != 3 {
 		usage()
 		os.Exit(1)
